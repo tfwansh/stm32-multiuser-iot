@@ -1,0 +1,222 @@
+# ============================================
+# Node.js / NPM
+# ============================================
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+lerna-debug.log*
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# ============================================
+# Environment Variables & Secrets
+# ============================================
+.env
+.env.local
+.env.development
+.env.production
+.env.test
+*.pem
+*.key
+*.crt
+secrets/
+credentials/
+config/local.json
+config/production.json
+
+# ============================================
+# Node-RED Specific
+# ============================================
+.node-red/
+flows_*.json.backup
+settings.js.backup
+lib/flows/
+.config.nodes.json
+.config.runtime.json
+.sessions.json
+
+# ============================================
+# Logs
+# ============================================
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+combined.log
+error.log
+access.log
+debug.log
+
+# ============================================
+# Database Files
+# ============================================
+*.db
+*.sqlite
+*.sqlite3
+data/
+db/
+*.rdb
+dump.rdb
+
+# ============================================
+# IDE / Editor Files
+# ============================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+*.sublime-project
+*.sublime-workspace
+.project
+.settings/
+.classpath
+.metadata/
+
+# ============================================
+# Operating System Files
+# ============================================
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# Linux
+*~
+.directory
+.Trash-*
+
+# ============================================
+# Build / Distribution
+# ============================================
+dist/
+build/
+out/
+*.tgz
+*.tar.gz
+*.zip
+
+# ============================================
+# Testing & Coverage
+# ============================================
+coverage/
+.nyc_output/
+*.lcov
+.jest/
+test-results/
+junit.xml
+
+# ============================================
+# Temporary Files
+# ============================================
+tmp/
+temp/
+*.tmp
+*.bak
+*.cache
+.cache/
+
+# ============================================
+# MQTT / Mosquitto
+# ============================================
+mosquitto.db
+mosquitto.log
+*.pid
+
+# ============================================
+# SSL Certificates (if self-generated)
+# ============================================
+certs/
+ssl/
+*.csr
+
+# ============================================
+# Deployment
+# ============================================
+.terraform/
+*.tfstate
+*.tfstate.backup
+ansible/*.retry
+.ansible/
+
+# ============================================
+# Docker
+# ============================================
+docker-compose.override.yml
+.dockerignore
+
+# ============================================
+# Cloud Provider Credentials
+# ============================================
+.azure/
+.aws/
+gcloud/
+*.json  # But allow package.json
+
+# Re-include specific JSON files we want to keep
+!package.json
+!tsconfig.json
+!jsconfig.json
+
+# ============================================
+# Backup Files
+# ============================================
+*.backup
+*.old
+*.orig
+backup/
+backups/
+
+# ============================================
+# Documentation Build Files
+# ============================================
+docs/_build/
+site/
+.docusaurus/
+
+# ============================================
+# Frontend Build Artifacts
+# ============================================
+public/build/
+public/dist/
+public/bundle.js
+public/bundle.js.map
+
+# ============================================
+# Private Configuration Files
+# ============================================
+# MQTT broker passwords
+mosquitto_passwd
+# Custom configs with sensitive data
+*-private.conf
+*-secret.conf
+
+# ============================================
+# Performance & Profiling
+# ============================================
+*.prof
+*.trace
+.clinic/
+flamegraph.html
+
+# ============================================
+# Miscellaneous
+# ============================================
+.history/
+*.pid
+*.seed
+*.pid.lock
+
