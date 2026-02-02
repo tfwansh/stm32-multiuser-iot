@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>STM32 Multi-User Dashboard</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="https://unpkg.com/mqtt@5.3.5/dist/mqtt.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1"></script>
+</head>
+<body>
+  <div class="container">
+    <!-- Header -->
+    <header>
+      <h1>🔧 STM32 IoT Control Panel</h1>
+      <div class="header-info">
+        <span id="connection-status" class="status offline">Disconnected</span>
+        <span id="user-badge" class="user-badge">User: <strong id="current-user">...</strong></span>
+      </div>
+    </header>
+
+    <!-- Lock Warning Banner (hidden by default) -->
+    <div id="lock-banner" class="lock-banner hidden">
+      ⚠️ <strong id="lock-owner">UserX</strong> is currently controlling this board
+      <span id="lock-countdown"></span>
+    </div>
+
+    <!-- Board Selection -->
+    <section class="card">
+      <h2>Board Selection</h2>
+      <div class="form-group">
+        <label for="board-select">Select Board:</label>
+        <select id="board-select">
+          <option value="stm32-01">STM32-01 (Development)</option>
+          <option value="stm32-02">STM32-02 (Testing)</option>
+          <option value="stm32-03">STM32-03 (Production)</option>
+        </select>
+        <label for="user-input">Your Username:</label>
+        <input type="text" id="user-input" placeholder="Enter your name (e.g., Alice)" />
+        <button id="connect-btn" class="btn btn-primary">Connect</button>
+      </div>
+    </section>
+
+    <!-- Main Dashboard (hidden until connected) -->
+    <div id="dashboard-content" class="hidden">
+      
+      <!-- Actuator Controls -->
+      <section class="card">
+        <h2>⚡ Actuator Controls</h2>
+        
+        <div class="control-group">
+          <label>DAC1 Output (0-4095 mV)</label>
+          <div class="slider-container">
+            <input type="range" id="dac1-slider" min="0" max="4095" value="0" step="1">
+            <input type="number" id="dac1-value" min="0" max="4095" value="0" class="value-input">
+            <span class="unit">mV</span>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label>DAC2 Output (0-4095 mV)</label>
+          <div class="slider-container">
+            <input type="range" id="dac2-slider" min="0" max="4095" value="0" step="1">
+            <input type="number" id="dac2-value" min="0" max="4095" value="0" class="value-input">
+            <span class="unit">mV</span>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label>LED6 (Red LED)</label>
+          <div class="toggle-container">
+            <button id="led6-toggle" class="btn btn-toggle off" data-state="false">
+              <span class="toggle-label">OFF</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label>Telemetry Rate (10ms - 10s)</label>
+          <div class="slider-container">
+            <input type="range" id="latency-slider" min="10" max="10000" value="100" step="10">
+            <input type="number" id="latency-value" min="10" max="10000" value="100" class="value-input">
+            <span class="unit">ms</span>
+          </div>
+        </div>
+
+        <div class="metadata">
+          <small>Last controlled by: <strong id="last-user">system</strong></small>
+        </div>
+      </section>
+
+      <!-- Sensor Telemetry -->
+      <section class="card">
+        <h2>📊 Sensor Telemetry</h2>
+        <div class="telemetry-grid">
+          <div class="telemetry-item">
+            <span class="telemetry-label">Temperature</span>
+            <span class="telemetry-value" id="temp-value">--</span>
+            <span class="telemetry-unit">°C</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="telemetry-label">Humidity</span>
+            <span class="telemetry-value" id="humid-value">--</span>
+            <span class="telemetry-unit">%</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="telemetry-label">Pressure</span>
+            <span class="telemetry-value" id="press-value">--</span>
+            <span class="telemetry-unit">hPa</span>
+          </div>
+        </div>
+
+        <h3>ADC Channels</h3>
+        <div class="adc-grid">
+          <div class="adc-channel">
+            <label>ADC0</label>
+            <span id="adc0-value">0</span>
+          </div>
+          <div class="adc-channel">
+            <label>ADC1</label>
+            <span id="adc1-value">0</span>
+          </div>
+          <div class="adc-channel">
+            <label>ADC2</label>
+            <span id="adc2-value">0</span>
+          </div>
+          <div class="adc-channel">
+            <label>ADC3</label>
+            <span id="adc3-value">0</span>
+          </div>
+          <div class="adc-channel">
+            <label>ADC4</label>
+            <span id="adc4-value">0</span>
+          </div>
+          <div class="adc-channel">
+            <label>ADC5</label>
+            <span id="adc5-value">0</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Telemetry Chart -->
+      <section class="card">
+        <h2>📈 Temperature Trend</h2>
+        <canvas id="temp-chart"></canvas>
+      </section>
+
+    </div>
+
+    <!-- Toast Notifications -->
+    <div id="toast-container"></div>
+
+  </div>
+
+  <script src="dashboard.js"></script>
+</body>
+</html>
