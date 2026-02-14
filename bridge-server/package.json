@@ -1,7 +1,7 @@
 {
   "name": "stm32-bridge-server",
-  "version": "3.0.0",
-  "description": "Multi-user MQTT bridge server with command queue and locking",
+  "version": "3.0.1",
+  "description": "Multi-user MQTT bridge server with command coalescing, locking, and basic metrics",
   "main": "server.js",
   "type": "module",
   "scripts": {
@@ -9,14 +9,21 @@
     "dev": "nodemon server.js",
     "test": "node --test"
   },
-  "keywords": ["mqtt", "iot", "stm32", "bridge", "websocket"],
+  "keywords": [
+    "mqtt",
+    "iot",
+    "stm32",
+    "bridge",
+    "websocket"
+  ],
   "author": "Antigravity",
   "license": "MIT",
   "dependencies": {
     "mqtt": "^5.3.5",
     "dotenv": "^16.4.1",
     "express": "^4.18.2",
-    "cors": "^2.8.5"
+    "cors": "^2.8.5",
+    "prom-client": "^14.1.0"
   },
   "devDependencies": {
     "nodemon": "^3.0.3"

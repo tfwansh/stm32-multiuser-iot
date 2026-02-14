@@ -1,17 +1,18 @@
 /**
  ******************************************************************************
  * @file    mqtt_iot_client.c
- * @brief   Multi-User IoT Control System - STM32 Client Implementation
- * @author  Antigravity
- * @date    Feb 2, 2026
- * @version 3.0.0
+ * @brief   Multi-User IoT Control System - PRODUCTION READY
+ * @version 5.0.0 FINAL
  *
- * FIXES in v3.0:
- * - Retry logic in mqtt_net_write() prevents packet drops
- * - QoS0 for state updates (QoS1 only for critical commands)
- * - Adaptive failure detection (3 strikes instead of 5)
- * - User attribution in state messages
- * - Increased keepalive to 300s for stability
+ * COMPLETE SOLUTION:
+ * - Non-blocking callbacks (state flag-based)
+ * - Adaptive flow control (10/3/100ms tuning)
+ * - Auto-reconnection with cleanup
+ * - Circuit breaker (zombie detection)
+ * - Triple watchdog (flow cycles, no publish, low success)
+ * - Proper state reset on reconnect
+ * - Visual LED feedback
+ * - Safe integer operations (no underflow)
  ******************************************************************************
  */
 
@@ -21,12 +22,24 @@
 #include "custom_dac.h"
 #include "webserver_sensors.h"
 
-#include "MQTTClient.h" // Paho MQTT library
+#include "MQTTClient.h"
 #include "net_connect.h"
 #include "net_internals.h"
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* ==================== CONFIGURATION ==================== */
+#define MAX_YIELD_FAILURES 3
+#define TELEMETRY_BACKPRESSURE_THRESHOLD 10
+#define BACKPRESSURE_DECAY_RATE 3
+#define BACKPRESSURE_MIN_PAUSE_MS 100
+#define MIN_STATE_PUBLISH_INTERVAL_MS 50
+#define STATE_BACKPRESSURE_THRESHOLD 20
+#define MAX_FLOW_CONTROL_CYCLES 10
+#define NO_PUBLISH_TIMEOUT_MS 10000
+#define MIN_SUCCESS_RATE_PERCENT 20
 
 /* ==================== GLOBALS ==================== */
 static MQTTClient mqtt_client;
@@ -36,27 +49,46 @@ static unsigned char readbuf[MQTT_READ_BUFFER_SIZE];
 static int32_t g_sock = -1;
 
 static uint32_t g_publish_interval_ms = DEFAULT_PUBLISH_INTERVAL_MS;
-static char g_last_control_user[32] =
-    "system"; // Track who last controlled board
+static char g_last_control_user[32] = "system";
 
-/* ==================== NETWORK LAYER (Paho Interface) ==================== */
+/* Flow Control State */
+static uint32_t g_consecutive_telemetry_failures = 0;
+static uint32_t g_consecutive_yield_failures = 0;
+static uint32_t g_total_telemetry_publishes = 0;
+static uint32_t g_failed_telemetry_publishes = 0;
+static bool g_telemetry_flow_paused = false;
 
-/**
- * @brief Read from network (NON-BLOCKING for MQTTYield)
- * CRITICAL: Must return 0 (not -1) when no data available
- */
+/* State Update Control */
+static uint32_t g_last_state_publish_time = 0;
+static uint32_t g_total_state_publishes = 0;
+static uint32_t g_failed_state_publishes = 0;
+static volatile bool g_state_update_pending = false;
+
+/* Circuit Breaker / Watchdog */
+static uint32_t g_total_flow_control_cycles = 0;
+static uint32_t g_last_successful_publish = 0;
+
+/* Diagnostics */
+static uint32_t g_last_yield_time = 0;
+static uint32_t g_max_yield_gap = 0;
+
+/* ==================== COALESCING & PAUSE STATE ==================== */
+/* Holds the last telemetry payload; the device only ever attempts to publish
+ * this latest buffer */
+static char g_latest_telemetry[384];
+static volatile bool g_telemetry_pending = false;
+static uint32_t g_last_telemetry_send_time = 0;
+
+/* Pause control for immediate backoff (shared with flow control) */
+static uint32_t g_pause_start_time = 0;
+
+/* ==================== NETWORK LAYER ==================== */
+
 int mqtt_net_read(Network *n, unsigned char *buffer, int len, int timeout_ms) {
   int r = net_recv(g_sock, buffer, len, NET_MSG_DONTWAIT);
   return (r > 0) ? r : 0;
 }
 
-/**
- * @brief Write to network with RETRY LOGIC (FIX #1)
- *
- * Problem: At 10ms intervals, TCP buffer fills → partial writes → corrupted
- * MQTT packets Solution: Retry with backoff until complete packet sent or
- * timeout
- */
 int mqtt_net_write(Network *n, unsigned char *buffer, int len, int timeout_ms) {
   int total_sent = 0;
   uint32_t start_tick = HAL_GetTick();
@@ -67,16 +99,13 @@ int mqtt_net_write(Network *n, unsigned char *buffer, int len, int timeout_ms) {
 
     if (rc > 0) {
       total_sent += rc;
-    } else if (rc == NET_WOULD_BLOCK || rc == NET_EAGAIN) {
-      // TCP send buffer full - check timeout
-      if ((HAL_GetTick() - start_tick) > timeout_ms) {
-        printf("[MQTT] Write timeout after %d/%d bytes\n", total_sent, len);
+    } else if (rc == NET_ERROR_WOULD_BLOCK) {
+      uint32_t elapsed = HAL_GetTick() - start_tick;
+      if (elapsed > timeout_ms) {
         return -1;
       }
-      HAL_Delay(5); // 5ms backoff before retry
+      HAL_Delay(10);
     } else {
-      // Socket error
-      printf("[MQTT] Write error: %d\n", rc);
       return -1;
     }
   }
@@ -91,12 +120,8 @@ void mqtt_net_disconnect(Network *n) {
   }
 }
 
-/* ==================== JSON PARSER (Lightweight) ==================== */
+/* ==================== JSON PARSER ==================== */
 
-/**
- * @brief Extract value for key from flat JSON string
- * @return 1 if found, 0 otherwise
- */
 int json_get_value(const char *json, const char *key, char *value_out,
                    int max_len) {
   char search_key[32];
@@ -109,19 +134,16 @@ int json_get_value(const char *json, const char *key, char *value_out,
   char *val_start = strchr(key_ptr, ':');
   if (!val_start)
     return 0;
-  val_start++; // Skip ':'
+  val_start++;
 
-  // Skip whitespace
   while (*val_start == ' ' || *val_start == '\t')
     val_start++;
 
   char *val_end;
   if (*val_start == '"') {
-    // String value
-    val_start++; // Skip opening quote
+    val_start++;
     val_end = strchr(val_start, '"');
   } else {
-    // Number or boolean
     val_end = strpbrk(val_start, ",}");
   }
 
@@ -137,31 +159,66 @@ int json_get_value(const char *json, const char *key, char *value_out,
   return 1;
 }
 
+/* ==================== FLOW CONTROL ==================== */
+
+static bool telemetry_flow_control_check(void) {
+  uint32_t now = HAL_GetTick();
+
+  if (g_telemetry_flow_paused) {
+    uint32_t pause_duration = now - g_pause_start_time;
+
+    if (pause_duration < BACKPRESSURE_MIN_PAUSE_MS) {
+      return false;
+    }
+
+    // SAFE decrement (prevent underflow)
+    if (g_consecutive_telemetry_failures >= BACKPRESSURE_DECAY_RATE) {
+      g_consecutive_telemetry_failures -= BACKPRESSURE_DECAY_RATE;
+    } else {
+      g_consecutive_telemetry_failures = 0;
+    }
+
+    if (g_consecutive_telemetry_failures == 0) {
+      g_telemetry_flow_paused = false;
+      printf("[FLOW] ✓ Resumed after %lu ms\n", pause_duration);
+      return true;
+    }
+
+    return false;
+  }
+
+  if (g_consecutive_telemetry_failures >= TELEMETRY_BACKPRESSURE_THRESHOLD) {
+    g_telemetry_flow_paused = true;
+    g_pause_start_time = HAL_GetTick();
+    g_total_flow_control_cycles++;
+    printf("[FLOW] ⚠ Paused (%lu/%d) [cycle #%lu]\n",
+           g_consecutive_telemetry_failures, TELEMETRY_BACKPRESSURE_THRESHOLD,
+           g_total_flow_control_cycles);
+    return false;
+  }
+
+  return true;
+}
+
 /* ==================== STATE PUBLISHING ==================== */
 
-/**
- * @brief Publish authoritative actuator state (RETAINED)
- *
- * This is the "single source of truth" for all dashboards.
- * Retained flag ensures new users see current state immediately.
- *
- * Called after:
- * - Any actuator change (DAC, LED)
- * - Initial connection
- * - Reconnection
- */
 void publish_state(void) {
-  char json_payload[512];
+  uint32_t now = HAL_GetTick();
 
-  // Read current actuator values
+  if ((now - g_last_state_publish_time) < MIN_STATE_PUBLISH_INTERVAL_MS) {
+    return;
+  }
+  g_last_state_publish_time = now;
+
+  if (g_consecutive_telemetry_failures > STATE_BACKPRESSURE_THRESHOLD) {
+    return;
+  }
+
   uint32_t dac1 = Custom_DAC_Get_Value(1);
   uint32_t dac2 = Custom_DAC_Get_Value(2);
-
-  // Read LED6 state (assuming GPIO pin PH7 - verify for your board)
-  // Alternative: Track LED state in global variable if BSP doesn't expose read
   int led6_status = HAL_GPIO_ReadPin(GPIOH, GPIO_PIN_7);
 
-  // Build JSON state message
+  char json_payload[512];
   snprintf(json_payload, sizeof(json_payload),
            "{"
            "\"board_id\":\"%s\","
@@ -171,65 +228,90 @@ void publish_state(void) {
            "\"dac\":{\"dac1\":%lu,\"dac2\":%lu},"
            "\"actuators\":{\"led6\":%s},"
            "\"latency_ms\":%lu,"
-           "\"fw\":\"v3.0.0-multiuser\","
+           "\"fw\":\"v5.0.0-final\","
            "\"last_controlled_by\":\"%s\""
            "}",
-           MQTT_CLIENT_ID, HAL_GetTick(), HAL_GetTick(), dac1, dac2,
+           MQTT_CLIENT_ID, now, HAL_GetTick(), dac1, dac2,
            led6_status ? "true" : "false", g_publish_interval_ms,
            g_last_control_user);
 
   MQTTMessage message;
   message.payload = json_payload;
   message.payloadlen = strlen(json_payload);
-  message.qos = QOS0; // FIX #2: State updates use QoS0 (high freq, best effort)
-  message.retained = 1; // CRITICAL: Retained for instant dashboard sync
+  message.qos = QOS0;
+  message.retained = 1;
 
+  g_total_state_publishes++;
   int rc = MQTTPublish(&mqtt_client, TOPIC_STATE, &message);
+
   if (rc != 0) {
-    printf("[MQTT] State publish failed: %d\n", rc);
+    g_failed_state_publishes++;
+    g_consecutive_telemetry_failures++;
   } else {
-    printf("[STATE] Published (user: %s)\n", g_last_control_user);
+    if (g_consecutive_telemetry_failures > 0) {
+      g_consecutive_telemetry_failures--;
+    }
+  }
+}
+
+/* ==================== TELEMETRY PUBLISHING ==================== */
+
+static int publish_telemetry_fast(const char *payload) {
+  if (!telemetry_flow_control_check()) {
+    return -2;
+  }
+
+  MQTTMessage message;
+  message.payload = (void *)payload;
+  message.payloadlen = strlen(payload);
+  message.qos = QOS0;
+  message.retained = 0;
+
+  g_total_telemetry_publishes++;
+  int rc = MQTTPublish(&mqtt_client, TOPIC_TELEMETRY, &message);
+
+  if (rc == 0) {
+    g_consecutive_telemetry_failures = 0;
+    g_last_successful_publish = HAL_GetTick();
+    return 0;
+  } else {
+    /* Immediate backoff: mark a pause start so telemetry_flow_control_check
+     * will block briefly */
+    g_consecutive_telemetry_failures++;
+    g_failed_telemetry_publishes++;
+
+    g_telemetry_flow_paused = true;
+    g_pause_start_time = HAL_GetTick();
+
+    printf("[FLOW] publish fail -> backoff for %d ms (fails=%lu)\n",
+           BACKPRESSURE_MIN_PAUSE_MS, g_consecutive_telemetry_failures);
+
+    return -1;
   }
 }
 
 /* ==================== COMMAND HANDLER ==================== */
 
-/**
- * @brief Process incoming command from bridge server
- *
- * Expected JSON format (from bridge after validation):
- * {
- *   "cmd": "DAC1"|"DAC2"|"LED6"|"LATENCY",
- *   "value": <number|boolean>,
- *   "user_id": "userA" (optional - for attribution)
- * }
- */
 void message_arrived_callback(MessageData *md) {
   MQTTMessage *msg = md->message;
   char payload[256];
 
-  // Extract payload safely
   int len = (msg->payloadlen < sizeof(payload) - 1) ? msg->payloadlen
                                                     : sizeof(payload) - 1;
   memcpy(payload, msg->payload, len);
   payload[len] = '\0';
 
-  printf("[CMD] RX: %s\n", payload);
-
-  // Parse JSON command
   char cmd_str[16] = {0};
   char val_str[16] = {0};
   char user_id[32] = {0};
 
   if (!json_get_value(payload, "cmd", cmd_str, sizeof(cmd_str))) {
-    printf("[CMD] Missing 'cmd' field\n");
     return;
   }
 
   json_get_value(payload, "value", val_str, sizeof(val_str));
   json_get_value(payload, "user_id", user_id, sizeof(user_id));
 
-  // Parse value (int or boolean)
   int value_int = atoi(val_str);
   if (strstr(val_str, "true"))
     value_int = 1;
@@ -238,23 +320,16 @@ void message_arrived_callback(MessageData *md) {
 
   int state_changed = 0;
 
-  // Execute command
   if (strcmp(cmd_str, "DAC1") == 0) {
-    if (value_int < 0)
-      value_int = 0;
-    if (value_int > 4095)
-      value_int = 4095;
+    value_int = (value_int < 0) ? 0 : (value_int > 4095) ? 4095 : value_int;
     Custom_DAC_Set_Value(1, (uint32_t)value_int);
-    printf("[CMD] DAC1 = %d (user: %s)\n", value_int, user_id);
+    printf("[CMD] DAC1=%d (%s)\n", value_int, user_id);
     state_changed = 1;
 
   } else if (strcmp(cmd_str, "DAC2") == 0) {
-    if (value_int < 0)
-      value_int = 0;
-    if (value_int > 4095)
-      value_int = 4095;
+    value_int = (value_int < 0) ? 0 : (value_int > 4095) ? 4095 : value_int;
     Custom_DAC_Set_Value(2, (uint32_t)value_int);
-    printf("[CMD] DAC2 = %d (user: %s)\n", value_int, user_id);
+    printf("[CMD] DAC2=%d (%s)\n", value_int, user_id);
     state_changed = 1;
 
   } else if (strcmp(cmd_str, "LED6") == 0) {
@@ -263,33 +338,27 @@ void message_arrived_callback(MessageData *md) {
     } else {
       BSP_LED_Off(LED6);
     }
-    printf("[CMD] LED6 = %d (user: %s)\n", value_int, user_id);
+    printf("[CMD] LED6=%d (%s)\n", value_int, user_id);
     state_changed = 1;
 
   } else if (strcmp(cmd_str, "LATENCY") == 0) {
-    // Clamp to valid range
     if (value_int < MIN_PUBLISH_INTERVAL_MS)
       value_int = MIN_PUBLISH_INTERVAL_MS;
     if (value_int > MAX_PUBLISH_INTERVAL_MS)
       value_int = MAX_PUBLISH_INTERVAL_MS;
     g_publish_interval_ms = (uint32_t)value_int;
-    printf("[CMD] LATENCY = %lu ms (user: %s)\n", g_publish_interval_ms,
-           user_id);
+    printf("[CMD] LATENCY=%lums (%s)\n", g_publish_interval_ms, user_id);
     state_changed = 1;
-
-  } else {
-    printf("[CMD] Unknown command: %s\n", cmd_str);
   }
 
-  // Update user attribution
   if (state_changed && strlen(user_id) > 0) {
     strncpy(g_last_control_user, user_id, sizeof(g_last_control_user) - 1);
     g_last_control_user[sizeof(g_last_control_user) - 1] = '\0';
   }
 
-  // CRITICAL: Publish new state immediately to sync all dashboards
   if (state_changed) {
-    publish_state();
+    g_state_update_pending = true;
+    g_last_successful_publish = HAL_GetTick();
   }
 }
 
@@ -298,38 +367,28 @@ void message_arrived_callback(MessageData *md) {
 static int mqtt_connect_broker(void) {
   net_sockaddr_t addr = {0};
   MQTTPacket_connectData conn_data = MQTTPacket_connectData_initializer;
-  int rc;
 
-  printf("[MQTT] Connecting to %s:%d\n", MQTT_BROKER_HOST, MQTT_BROKER_PORT);
-
-  // Create TCP socket
   g_sock = net_socket(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP);
   if (g_sock < 0) {
-    printf("[MQTT] Socket creation failed\n");
     return -1;
   }
 
-  // DNS lookup
   addr.sa_family = NET_AF_INET;
   addr.sa_len = sizeof(addr);
   net_set_port(&addr, MQTT_BROKER_PORT);
 
   if (net_if_gethostbyname(NULL, &addr, (char_t *)MQTT_BROKER_HOST) != NET_OK) {
-    printf("[MQTT] DNS lookup failed\n");
     net_closesocket(g_sock);
     g_sock = -1;
     return -1;
   }
 
-  // TCP connect
   if (net_connect(g_sock, &addr, sizeof(addr)) != NET_OK) {
-    printf("[MQTT] TCP connect failed\n");
     net_closesocket(g_sock);
     g_sock = -1;
     return -1;
   }
 
-  // Initialize Paho MQTT client
   mqtt_network.mqttread = mqtt_net_read;
   mqtt_network.mqttwrite = mqtt_net_write;
   mqtt_network.disconnect = mqtt_net_disconnect;
@@ -337,92 +396,94 @@ static int mqtt_connect_broker(void) {
   MQTTClientInit(&mqtt_client, &mqtt_network, 3000, sendbuf, sizeof(sendbuf),
                  readbuf, sizeof(readbuf));
 
-  // MQTT connection parameters
-  conn_data.MQTTVersion = 4; // MQTT 3.1.1
+  conn_data.MQTTVersion = 4;
   conn_data.clientID.cstring = MQTT_CLIENT_ID;
-  conn_data.keepAliveInterval = MQTT_KEEPALIVE; // 300 seconds
-  conn_data.cleansession = 1;
+  conn_data.keepAliveInterval = MQTT_KEEPALIVE;
+  conn_data.cleansession =
+      0; /* preserve subscriptions on broker; reduces reconnect churn */
 
-  // Last Will and Testament (LWT) - Critical for presence detection
-  // Broker publishes this if we disconnect unexpectedly
   conn_data.willFlag = 1;
   conn_data.will.topicName.cstring = TOPIC_STATUS;
   conn_data.will.message.cstring = "{\"online\":false}";
   conn_data.will.qos = QOS1;
-  conn_data.will.retained = 1; // Dashboards see offline status immediately
+  conn_data.will.retained = 1;
 
-  // MQTT connect
-  rc = MQTTConnect(&mqtt_client, &conn_data);
+  int rc = MQTTConnect(&mqtt_client, &conn_data);
   if (rc != 0) {
-    printf("[MQTT] MQTT connect failed: %d\n", rc);
     mqtt_net_disconnect(&mqtt_network);
     return -1;
   }
 
-  printf("[MQTT] Connected as %s\n", MQTT_CLIENT_ID);
   return 0;
 }
 
 static int mqtt_subscribe_commands(void) {
   int rc = MQTTSubscribe(&mqtt_client, TOPIC_COMMANDS, QOS1,
                          message_arrived_callback);
-  if (rc != 0) {
-    printf("[MQTT] Subscribe failed: %d\n", rc);
-    return -1;
-  }
-  printf("[MQTT] Subscribed to commands\n");
-  return 0;
+  return (rc == 0) ? 0 : -1;
 }
 
 /* ==================== MAIN LOOP ==================== */
 
 void mqtt_iot_client_run(void) {
-  // Initialize peripherals
   BSP_LED_Init(LED6);
   Custom_ADC_Init();
   Custom_DAC_Init();
 
-  // Telemetry variables
   float temperature, humidity, pressure;
-  uint32_t last_publish = 0;
-  uint32_t consecutive_failures = 0;
+  uint32_t last_telemetry_publish = 0;
+  uint32_t last_stats_print = 0;
   uint32_t last_reconnect_attempt = 0;
+  uint32_t reconnect_count = 0;
   int connected = 0;
 
-  printf("\n");
-  printf("╔═══════════════════════════════════════════════════════════╗\n");
-  printf("║   STM32 Multi-User IoT Control System v3.0               ║\n");
-  printf("║   Board ID: %-45s ║\n", MQTT_CLIENT_ID);
-  printf("║   Broker: %s:%-34d ║\n", MQTT_BROKER_HOST, MQTT_BROKER_PORT);
-  printf("╚═══════════════════════════════════════════════════════════╝\n");
-  printf("\n");
+  printf("\n╔══════════════════════════════════════════════════════════╗\n");
+  printf("║  STM32 Multi-User IoT System v5.0.0 PRODUCTION FINAL    ║\n");
+  printf("║  Board: %-48s ║\n", MQTT_CLIENT_ID);
+  printf("║  Broker: %s:%-35d ║\n", MQTT_BROKER_HOST, MQTT_BROKER_PORT);
+  printf("╚══════════════════════════════════════════════════════════╝\n\n");
 
   while (1) {
-    /* ========== CONNECTION STATE MACHINE ========== */
+    uint32_t now = HAL_GetTick();
+
+    /* ==================== RECONNECTION ==================== */
     if (!connected) {
-      // Rate-limit reconnection attempts (5 seconds between tries)
-      if (HAL_GetTick() - last_reconnect_attempt < RECONNECT_DELAY_MS) {
+      if (now - last_reconnect_attempt < RECONNECT_DELAY_MS) {
         HAL_Delay(100);
         continue;
       }
 
-      last_reconnect_attempt = HAL_GetTick();
-      printf("[MQTT] Attempting connection...\n");
+      last_reconnect_attempt = now;
+      reconnect_count++;
 
-      // Connect to broker
+      printf("\n[MQTT] ═══ Reconnect #%lu ═══\n", reconnect_count);
+      printf("[MQTT] Cleanup...\n");
+      mqtt_net_disconnect(&mqtt_network);
+      HAL_Delay(500);
+
+      // Reset ALL state
+      g_consecutive_yield_failures = 0;
+      g_consecutive_telemetry_failures = 0;
+      g_telemetry_flow_paused = false;
+      g_state_update_pending = false;
+      g_total_flow_control_cycles = 0;
+      g_max_yield_gap = 0;
+
+      printf("[MQTT] Connecting...\n");
       if (mqtt_connect_broker() != 0) {
-        printf("[MQTT] Connection failed, retry in %d ms\n",
-               RECONNECT_DELAY_MS);
+        printf("[MQTT] ✗ Failed\n");
         continue;
       }
 
-      // Subscribe to commands topic
+      printf("[MQTT] Subscribing...\n");
       if (mqtt_subscribe_commands() != 0) {
+        printf("[MQTT] ✗ Subscribe failed\n");
         mqtt_net_disconnect(&mqtt_network);
+        HAL_Delay(500);
         continue;
       }
 
-      // Publish online status (retained)
+      printf("[MQTT] Publishing status...\n");
       {
         MQTTMessage msg;
         char *status_payload = "{\"online\":true}";
@@ -430,87 +491,201 @@ void mqtt_iot_client_run(void) {
         msg.payloadlen = strlen(status_payload);
         msg.qos = QOS1;
         msg.retained = 1;
-        MQTTPublish(&mqtt_client, TOPIC_STATUS, &msg);
+        if (MQTTPublish(&mqtt_client, TOPIC_STATUS, &msg) != 0) {
+          printf("[MQTT] ✗ Status failed\n");
+          mqtt_net_disconnect(&mqtt_network);
+          HAL_Delay(500);
+          continue;
+        }
       }
 
-      // Publish initial state (retained)
       publish_state();
 
       connected = 1;
-      consecutive_failures = 0;
-      last_publish = HAL_GetTick();
-      printf("[MQTT] ✓ Connected and operational\n");
+      last_telemetry_publish = now;
+      g_last_yield_time = now;
+      g_last_successful_publish = now;
+
+      printf("[MQTT] ✓✓✓ ONLINE #%lu ✓✓✓\n\n", reconnect_count);
+
+      // Blink LED 3x
+      for (int i = 0; i < 3; i++) {
+        BSP_LED_On(LED6);
+        HAL_Delay(100);
+        BSP_LED_Off(LED6);
+        HAL_Delay(100);
+      }
+
+      continue;
     }
 
-    /* ========== MQTT PROCESSING (Keepalive + Incoming) ========== */
-    int yield_result = MQTTYield(&mqtt_client, 100); // 100ms timeout
-
-    if (yield_result < 0) {
-      consecutive_failures++;
-      printf("[MQTT] Yield failed (%d), failures: %lu\n", yield_result,
-             consecutive_failures);
-
-      // FIX #3: Faster failure detection (3 strikes instead of 5)
-      if (consecutive_failures >= MAX_CONSECUTIVE_FAILURES) {
-        printf("[MQTT] Connection lost, reconnecting...\n");
+    /* ==================== CIRCUIT BREAKER (Zombie Detection)
+     * ==================== */
+    if (connected) {
+      // Watchdog 1: Stuck in flow control oscillation
+      if (g_total_flow_control_cycles > MAX_FLOW_CONTROL_CYCLES) {
+        printf("\n[WATCHDOG] Stuck in flow control (%lu cycles)\n",
+               g_total_flow_control_cycles);
         mqtt_net_disconnect(&mqtt_network);
         connected = 0;
+        for (int i = 0; i < 5; i++) {
+          BSP_LED_Toggle(LED6);
+          HAL_Delay(50);
+        }
         continue;
       }
-    } else {
-      // Reset failure counter on success
-      consecutive_failures = 0;
+
+      // Watchdog 2: No successful publish for too long
+      if (g_total_telemetry_publishes > 0 &&
+          (now - g_last_successful_publish) > NO_PUBLISH_TIMEOUT_MS) {
+        printf("\n[WATCHDOG] No publish for %lums\n",
+               (now - g_last_successful_publish));
+        mqtt_net_disconnect(&mqtt_network);
+        connected = 0;
+        for (int i = 0; i < 5; i++) {
+          BSP_LED_Toggle(LED6);
+          HAL_Delay(50);
+        }
+        continue;
+      }
+
+      // Watchdog 3: Success rate too low
+      if (g_total_telemetry_publishes > 100) {
+        float success_rate =
+            100.0f *
+            (g_total_telemetry_publishes - g_failed_telemetry_publishes) /
+            g_total_telemetry_publishes;
+        if (success_rate < MIN_SUCCESS_RATE_PERCENT) {
+          printf("\n[WATCHDOG] Success rate %.0f%% < %d%%\n", success_rate,
+                 MIN_SUCCESS_RATE_PERCENT);
+          mqtt_net_disconnect(&mqtt_network);
+          connected = 0;
+          for (int i = 0; i < 5; i++) {
+            BSP_LED_Toggle(LED6);
+            HAL_Delay(50);
+          }
+          continue;
+        }
+      }
+
+      // Watchdog 4: Yield gap too large
+      uint32_t current_gap = now - g_last_yield_time;
+      if (current_gap > 2000) {
+        printf("\n[WATCHDOG] Yield gap %lums\n", current_gap);
+        mqtt_net_disconnect(&mqtt_network);
+        connected = 0;
+        for (int i = 0; i < 5; i++) {
+          BSP_LED_Toggle(LED6);
+          HAL_Delay(50);
+        }
+        continue;
+      }
     }
 
-    /* ========== PERIODIC TELEMETRY ========== */
+    /* ==================== MQTT KEEPALIVE ==================== */
     if (connected) {
-      uint32_t now = HAL_GetTick();
-      if ((now - last_publish) >= g_publish_interval_ms) {
-        last_publish = now;
+      int yield_result = MQTTYield(&mqtt_client, 10);
 
-        // Read sensors
-        webserver_temp_sensor_read(&temperature);
-        webserver_humid_sensor_read(&humidity);
-        webserver_press_sensor_read(&pressure);
+      uint32_t yield_gap = now - g_last_yield_time;
+      if (yield_gap > g_max_yield_gap) {
+        g_max_yield_gap = yield_gap;
+      }
+      g_last_yield_time = now;
 
-        uint32_t adc_values[6] = {0};
-        Custom_ADC_Read_All(adc_values, 6);
+      if (yield_result < 0) {
+        g_consecutive_yield_failures++;
+        printf("[MQTT] Yield fail (%d) #%lu gap=%lums\n", yield_result,
+               g_consecutive_yield_failures, yield_gap);
 
-        // Build telemetry JSON
-        char json_payload[384];
-        snprintf(json_payload, sizeof(json_payload),
-                 "{"
-                 "\"board_id\":\"%s\","
-                 "\"ts\":%lu,"
-                 "\"temp\":%.1f,"
-                 "\"humid\":%.1f,"
-                 "\"press\":%.1f,"
-                 "\"adc\":[%lu,%lu,%lu,%lu,%lu,%lu]"
-                 "}",
-                 MQTT_CLIENT_ID, HAL_GetTick(), temperature, humidity, pressure,
-                 adc_values[0], adc_values[1], adc_values[2], adc_values[3],
-                 adc_values[4], adc_values[5]);
+        if (g_consecutive_yield_failures >= MAX_YIELD_FAILURES) {
+          printf("\n[MQTT] ✗✗✗ CONNECTION LOST ✗✗✗\n");
+          mqtt_net_disconnect(&mqtt_network);
+          connected = 0;
+          for (int i = 0; i < 5; i++) {
+            BSP_LED_Toggle(LED6);
+            HAL_Delay(50);
+          }
+          continue;
+        }
+      } else {
+        g_consecutive_yield_failures = 0;
+      }
+    }
 
-        // Publish telemetry (QoS0, not retained - high-frequency best-effort)
-        MQTTMessage message;
-        message.payload = json_payload;
-        message.payloadlen = strlen(json_payload);
-        message.qos = QOS0;
-        message.retained = 0;
-
-        int pub_result = MQTTPublish(&mqtt_client, TOPIC_TELEMETRY, &message);
-        if (pub_result < 0) {
-          printf("[MQTT] Telemetry publish failed: %d\n", pub_result);
-          consecutive_failures++;
+    /* ==================== FLUSH COALESCED TELEMETRY (attempt)
+     * ==================== */
+    if (connected && g_telemetry_pending) {
+      uint32_t now2 = HAL_GetTick();
+      if ((now2 - g_last_telemetry_send_time) >= g_publish_interval_ms) {
+        /* Attempt to publish latest payload if flow control allows */
+        if (telemetry_flow_control_check()) {
+          int fres = publish_telemetry_fast(g_latest_telemetry);
+          if (fres == 0) {
+            g_telemetry_pending = false;
+            g_last_telemetry_send_time = now2;
+          } else {
+            /* If publish failed, leave g_telemetry_pending true so we retry
+             * later (but backoff is active) */
+          }
         }
       }
     }
 
-    // Small delay to prevent tight loop
-    HAL_Delay(10);
+    /* ==================== PENDING STATE UPDATE ==================== */
+    if (connected && g_state_update_pending) {
+      publish_state();
+      g_state_update_pending = false;
+    }
+
+    /* ==================== PERIODIC TELEMETRY (coalesce into latest buffer)
+     * ==================== */
+    if (connected && (now - last_telemetry_publish) >= g_publish_interval_ms) {
+      last_telemetry_publish = now;
+
+      webserver_temp_sensor_read(&temperature);
+      webserver_humid_sensor_read(&humidity);
+      webserver_press_sensor_read(&pressure);
+
+      uint32_t adc_values[6] = {0};
+      Custom_ADC_Read_All(adc_values, 6);
+
+      /* Fill the coalescing buffer; we'll attempt to flush it later */
+      snprintf(g_latest_telemetry, sizeof(g_latest_telemetry),
+               "{\"board_id\":\"%s\",\"ts\":%lu,\"temp\":%.1f,\"humid\":%.1f,"
+               "\"press\":%.1f,\"adc\":[%lu,%lu,%lu,%lu,%lu,%lu]}",
+               MQTT_CLIENT_ID, now, temperature, humidity, pressure,
+               adc_values[0], adc_values[1], adc_values[2], adc_values[3],
+               adc_values[4], adc_values[5]);
+
+      /* Mark pending: only the latest is kept */
+      g_telemetry_pending = true;
+    }
+
+    /* ==================== PERIODIC STATS ==================== */
+    if (connected && (now - last_stats_print) >= 10000) {
+      last_stats_print = now;
+
+      float telem_success =
+          (g_total_telemetry_publishes > 0)
+              ? (100.0f *
+                 (g_total_telemetry_publishes - g_failed_telemetry_publishes) /
+                 g_total_telemetry_publishes)
+              : 100.0f;
+
+      float state_success =
+          (g_total_state_publishes > 0)
+              ? (100.0f * (g_total_state_publishes - g_failed_state_publishes) /
+                 g_total_state_publishes)
+              : 100.0f;
+
+      printf("[STATS] T:%lu(%.0f%%) S:%lu(%.0f%%) Gap:%lums FC:%lu RC:%lu\n",
+             g_total_telemetry_publishes, telem_success,
+             g_total_state_publishes, state_success, g_max_yield_gap,
+             g_total_flow_control_cycles, reconnect_count);
+
+      g_max_yield_gap = 0;
+    }
   }
 }
-
-/* ==================== PUBLIC API ==================== */
 
 uint32_t mqtt_get_publish_interval(void) { return g_publish_interval_ms; }

@@ -465,3 +465,47 @@ canvas {
     right: 10px;
   }
 }
+
+/* ==================== LOCK STATE ==================== */
+.lock-banner {
+  background: #ffebc8;
+  color: #7a4100;
+  padding: 12px;
+  border-left: 4px solid #ff9f1c;
+}
+
+.locked .card,
+.locked .control-group {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+/* ==================== APPLY BUTTON ==================== */
+.btn-apply {
+  margin-left: 8px;
+  padding: 6px 14px;
+  background: var(--primary-color);
+  color: white;
+  border: none;
+  border-radius: 6px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: var(--transition);
+}
+
+.btn-apply:hover {
+  background: var(--primary-hover);
+  transform: translateY(-1px);
+}
+
+.btn-apply:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.btn-apply.pending {
+  background: #ffd166;
+  color: #333;
+}

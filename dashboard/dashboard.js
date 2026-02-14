@@ -27,6 +27,9 @@ const CONFIG = {
     },
 };
 
+// Lock duration must match server (ms)
+const LOCK_DURATION_MS = 15000;
+
 /* ==================== STATE ==================== */
 const STATE = {
     client: null,
@@ -41,6 +44,7 @@ const STATE = {
         temperatures: [],
     },
     chart: null,
+    pending: { dac1: null, dac2: null, latency: null },
 };
 
 /* ==================== DOM ELEMENTS ==================== */
@@ -215,13 +219,19 @@ function handleStateUpdate(state) {
     if (state.last_controlled_by) {
         DOM.lastUser.textContent = state.last_controlled_by;
 
-        // Check if someone else has control
+        // Calculate time since server update
+        const timeSinceUpdate = Date.now() - (state.ts || 0);
+        const remaining = Math.max(0, LOCK_DURATION_MS - timeSinceUpdate);
+
         if (state.last_controlled_by !== STATE.currentUserId &&
-            state.last_controlled_by !== 'system') {
-            // Another user recently made a change
-            const timeSinceUpdate = Date.now() - (state.ts || 0);
-            if (timeSinceUpdate < 2000) { // Within lock window
-                showLockBanner(state.last_controlled_by, 2000 - timeSinceUpdate);
+            state.last_controlled_by !== 'system' &&
+            remaining > 0) {
+            // Another user has recent control -> show lock for remaining time
+            showLockBanner(state.last_controlled_by, remaining);
+        } else {
+            // No active lock by another user
+            if (STATE.lockOwner && STATE.lockOwner !== STATE.currentUserId) {
+                hideLockBanner();
             }
         }
     }
@@ -292,9 +302,13 @@ function handleNotification(notification) {
         } else {
             showToast(notification.message || 'Command failed', 'error');
         }
+    } else if (notification.type === 'accepted') {
+        // Server accepted and coalesced the command (you are owner)
+        showToast('Command accepted by server', 'info');
+        showLockBanner(STATE.currentUserId, LOCK_DURATION_MS);
     } else if (notification.type === 'success') {
-        // Command acknowledged
-        console.log('Command confirmed:', notification.cmd);
+        // Final confirmation
+        showToast('Command delivered', 'success');
     }
 }
 
@@ -313,16 +327,16 @@ function updateLED(state) {
     DOM.led6Toggle.querySelector('.toggle-label').textContent = isOn ? 'ON' : 'OFF';
 }
 
-function showLockBanner(owner, duration) {
+function showLockBanner(owner, durationMs) {
     STATE.lockOwner = owner;
-    STATE.lockExpiry = Date.now() + duration;
+    STATE.lockExpiry = Date.now() + durationMs;
 
     DOM.lockOwner.textContent = owner;
     DOM.lockBanner.classList.remove('hidden');
 
+    document.body.classList.add('locked');
     disableControls(true);
 
-    // Start countdown
     updateLockCountdown();
 }
 
@@ -330,6 +344,7 @@ function hideLockBanner() {
     DOM.lockBanner.classList.add('hidden');
     STATE.lockOwner = null;
     STATE.lockExpiry = 0;
+    document.body.classList.remove('locked');
     disableControls(false);
 }
 
@@ -354,6 +369,13 @@ function disableControls(disabled) {
     DOM.led6Toggle.disabled = disabled;
     DOM.latencySlider.disabled = disabled;
     DOM.latencyValue.disabled = disabled;
+    // Apply buttons
+    const dac1Apply = document.getElementById('dac1-apply');
+    const dac2Apply = document.getElementById('dac2-apply');
+    const latencyApply = document.getElementById('latency-apply');
+    if (dac1Apply) dac1Apply.disabled = disabled;
+    if (dac2Apply) dac2Apply.disabled = disabled;
+    if (latencyApply) latencyApply.disabled = disabled;
 }
 
 /* ==================== COMMAND SENDING ==================== */
@@ -361,6 +383,13 @@ function disableControls(disabled) {
 function sendCommand(cmd, value) {
     if (!STATE.connected) {
         showToast('Not connected to broker', 'error');
+        return;
+    }
+
+    // If someone else holds the lock, block the send
+    if (STATE.lockOwner && STATE.lockOwner !== STATE.currentUserId) {
+        const remaining = Math.max(0, STATE.lockExpiry - Date.now());
+        showToast(`Locked by ${STATE.lockOwner} — try again in ${Math.ceil(remaining / 1000)}s`, 'warning');
         return;
     }
 
@@ -374,12 +403,19 @@ function sendCommand(cmd, value) {
 
     const topic = `dashboard/${STATE.currentUserId}/command`;
 
+    // Brief disable during publish
+    disableControls(true);
+
     STATE.client.publish(topic, JSON.stringify(command), { qos: 1 }, (err) => {
+        disableControls(false);
+
         if (err) {
             console.error('Publish failed:', err);
             showToast('Failed to send command', 'error');
         } else {
             console.log('Command sent:', cmd, value);
+            // Optimistic UX: claim control locally for duration
+            showLockBanner(STATE.currentUserId, LOCK_DURATION_MS);
         }
     });
 }
@@ -389,30 +425,38 @@ function sendCommand(cmd, value) {
 // Connect button
 DOM.connectBtn.addEventListener('click', connectMQTT);
 
-// DAC1 slider
+// DAC1: preview on input, apply on button
 DOM.dac1Slider.addEventListener('input', (e) => {
     DOM.dac1Value.value = e.target.value;
+    STATE.pending.dac1 = parseInt(e.target.value);
 });
-DOM.dac1Slider.addEventListener('change', (e) => {
-    sendCommand('DAC1', parseInt(e.target.value));
+DOM.dac1Value.addEventListener('input', (e) => {
+    const v = Math.max(0, Math.min(4095, parseInt(e.target.value) || 0));
+    DOM.dac1Slider.value = v;
+    STATE.pending.dac1 = v;
 });
-DOM.dac1Value.addEventListener('change', (e) => {
-    const value = Math.max(0, Math.min(4095, parseInt(e.target.value) || 0));
-    DOM.dac1Slider.value = value;
-    sendCommand('DAC1', value);
+DOM.dac1Apply = document.getElementById('dac1-apply');
+DOM.dac1Apply.addEventListener('click', () => {
+    if (STATE.pending.dac1 === null) return;
+    sendCommand('DAC1', STATE.pending.dac1);
+    STATE.pending.dac1 = null;
 });
 
-// DAC2 slider
+// DAC2: preview on input, apply on button
 DOM.dac2Slider.addEventListener('input', (e) => {
     DOM.dac2Value.value = e.target.value;
+    STATE.pending.dac2 = parseInt(e.target.value);
 });
-DOM.dac2Slider.addEventListener('change', (e) => {
-    sendCommand('DAC2', parseInt(e.target.value));
+DOM.dac2Value.addEventListener('input', (e) => {
+    const v = Math.max(0, Math.min(4095, parseInt(e.target.value) || 0));
+    DOM.dac2Slider.value = v;
+    STATE.pending.dac2 = v;
 });
-DOM.dac2Value.addEventListener('change', (e) => {
-    const value = Math.max(0, Math.min(4095, parseInt(e.target.value) || 0));
-    DOM.dac2Slider.value = value;
-    sendCommand('DAC2', value);
+DOM.dac2Apply = document.getElementById('dac2-apply');
+DOM.dac2Apply.addEventListener('click', () => {
+    if (STATE.pending.dac2 === null) return;
+    sendCommand('DAC2', STATE.pending.dac2);
+    STATE.pending.dac2 = null;
 });
 
 // LED6 toggle
@@ -421,17 +465,21 @@ DOM.led6Toggle.addEventListener('click', () => {
     sendCommand('LED6', !currentState);
 });
 
-// Latency slider
+// Latency: preview on input, apply on button
 DOM.latencySlider.addEventListener('input', (e) => {
     DOM.latencyValue.value = e.target.value;
+    STATE.pending.latency = parseInt(e.target.value);
 });
-DOM.latencySlider.addEventListener('change', (e) => {
-    sendCommand('LATENCY', parseInt(e.target.value));
+DOM.latencyValue.addEventListener('input', (e) => {
+    const v = Math.max(10, Math.min(10000, parseInt(e.target.value) || 100));
+    DOM.latencySlider.value = v;
+    STATE.pending.latency = v;
 });
-DOM.latencyValue.addEventListener('change', (e) => {
-    const value = Math.max(10, Math.min(10000, parseInt(e.target.value) || 100));
-    DOM.latencySlider.value = value;
-    sendCommand('LATENCY', value);
+DOM.latencyApply = document.getElementById('latency-apply');
+DOM.latencyApply.addEventListener('click', () => {
+    if (STATE.pending.latency === null) return;
+    sendCommand('LATENCY', STATE.pending.latency);
+    STATE.pending.latency = null;
 });
 
 // Enter key in username field

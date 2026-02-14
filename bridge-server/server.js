@@ -35,7 +35,7 @@ const CONFIG = {
     port: parseInt(process.env.HTTP_PORT) || 3000,
   },
   locking: {
-    duration: parseInt(process.env.LOCK_DURATION_MS) || 2000, // 2 seconds
+    duration: parseInt(process.env.LOCK_DURATION_MS) || 15000, // 15 seconds
     maxQueueSize: parseInt(process.env.MAX_QUEUE_SIZE) || 100,
   },
   logLevel: process.env.LOG_LEVEL || 'info',
@@ -51,6 +51,10 @@ const log = {
   warn: (...args) => currentLogLevel <= 2 && console.warn('[WARN]', ...args),
   error: (...args) => currentLogLevel <= 3 && console.error('[ERROR]', ...args),
 };
+
+// Coalescing / throttle constants and runtime maps
+const DESIRED_STATE_FLUSH_MS = 10;     // publish interval per-board (ms) - tweak if needed
+const DASHBOARD_ACK_IMMEDIATE = true;  // send accepted ack immediately on coalesce
 
 /* ==================== STATE MANAGEMENT ==================== */
 
@@ -75,7 +79,7 @@ class BoardLockManager {
     // Check if lock exists and is still valid
     if (existingLock) {
       const elapsed = now - existingLock.timestamp;
-      
+
       if (elapsed < this.lockDuration) {
         // Lock held by someone else
         if (existingLock.user_id !== userId) {
@@ -89,7 +93,7 @@ class BoardLockManager {
         this.refresh(boardId, userId, command);
         return { granted: true, owner: userId, retry_after: 0 };
       }
-      
+
       // Lock expired - clean up
       this.release(boardId);
     }
@@ -171,9 +175,9 @@ class CommandQueue extends EventEmitter {
 
   async process() {
     if (this.processing || this.queue.length === 0) return;
-    
+
     this.processing = true;
-    
+
     while (this.queue.length > 0) {
       const command = this.queue.shift();
       try {
@@ -181,11 +185,11 @@ class CommandQueue extends EventEmitter {
       } catch (err) {
         log.error('Command processing error:', err);
       }
-      
+
       // Small delay to prevent overwhelming STM32
       await new Promise(resolve => setTimeout(resolve, 10));
     }
-    
+
     this.processing = false;
   }
 }
@@ -204,6 +208,25 @@ class BridgeServer {
       locksGranted: 0,
       locksRejected: 0,
     };
+
+    // Desired-state coalescing
+    // desiredStates: boardId -> { payload: {cmd:value,...}, owner: userId, ts: timestamp }
+    this.desiredStates = new Map();
+    this.pendingBoards = new Set();
+    // lastPublished: boardId -> timestamp
+    this.lastPublished = new Map();
+
+    // Setup command queue processor (kept for non-hot path tasks)
+    this.commandQueue.on('process', (cmd) => this.processCommand(cmd));
+
+    // Start periodic flush loop for coalesced commands
+    setInterval(() => {
+      try {
+        this.flushDesiredStates();
+      } catch (err) {
+        log.error('flushDesiredStates error:', err);
+      }
+    }, DESIRED_STATE_FLUSH_MS);
   }
 
   /**
@@ -211,14 +234,14 @@ class BridgeServer {
    */
   connect() {
     log.info(`Connecting to MQTT broker at ${CONFIG.mqtt.host}:${CONFIG.mqtt.port}`);
-    
+
     this.client = mqtt.connect(`mqtt://${CONFIG.mqtt.host}:${CONFIG.mqtt.port}`, {
       clientId: CONFIG.mqtt.clientId,
       username: CONFIG.mqtt.username,
       password: CONFIG.mqtt.password,
       reconnectPeriod: CONFIG.mqtt.reconnectPeriod,
       connectTimeout: CONFIG.mqtt.connectTimeout,
-      clean: true,
+      clean: false, // keep subscriptions on reconnect to reduce churn
     });
 
     this.client.on('connect', () => this.onConnect());
@@ -226,9 +249,6 @@ class BridgeServer {
     this.client.on('error', (err) => this.onError(err));
     this.client.on('offline', () => log.warn('MQTT client offline'));
     this.client.on('reconnect', () => log.info('Reconnecting to broker...'));
-
-    // Setup command queue processor
-    this.commandQueue.on('process', (cmd) => this.processCommand(cmd));
   }
 
   /**
@@ -236,7 +256,7 @@ class BridgeServer {
    */
   onConnect() {
     log.info('✓ Connected to MQTT broker');
-    
+
     // Subscribe to all dashboard commands (wildcard)
     this.client.subscribe('dashboard/+/command', { qos: 1 }, (err) => {
       if (err) {
@@ -271,24 +291,24 @@ class BridgeServer {
   onMessage(topic, payload) {
     try {
       const message = JSON.parse(payload.toString());
-      
+
       // Route based on topic pattern
       if (topic.startsWith('dashboard/') && topic.endsWith('/command')) {
         // Extract user_id from topic: dashboard/{user_id}/command
         const userId = topic.split('/')[1];
         this.handleDashboardCommand(userId, message);
-        
+
       } else if (topic.match(/^stm32\/[^/]+\/state$/)) {
         // Board state update
         const boardId = topic.split('/')[1];
         this.handleBoardState(boardId, message);
-        
+
       } else if (topic.match(/^stm32\/[^/]+\/status$/)) {
         // Board status (online/offline)
         const boardId = topic.split('/')[1];
         this.handleBoardStatus(boardId, message);
       }
-      
+
     } catch (err) {
       log.error('Message parsing error:', err, 'Topic:', topic, 'Payload:', payload.toString());
     }
@@ -299,7 +319,7 @@ class BridgeServer {
    */
   handleDashboardCommand(userId, command) {
     const { board_id, cmd, value } = command;
-    
+
     if (!board_id || !cmd || value === undefined) {
       log.warn(`Invalid command from ${userId}:`, command);
       this.sendNotification(userId, {
@@ -313,9 +333,9 @@ class BridgeServer {
 
     log.debug(`Command received: ${userId} → ${board_id}: ${cmd}=${value}`);
 
-    // Check lock status
+    // Acquire lock (retains existing optimistic lock semantics)
     const lockResult = this.lockManager.acquire(board_id, userId, cmd);
-    
+
     if (!lockResult.granted) {
       log.info(`Lock denied: ${board_id} owned by ${lockResult.owner} (${lockResult.retry_after}ms remaining)`);
       this.sendNotification(userId, {
@@ -332,16 +352,33 @@ class BridgeServer {
 
     this.statistics.locksGranted++;
 
-    // Enqueue command for processing
-    this.commandQueue.enqueue({
-      board_id,
-      user_id: userId,
-      cmd,
-      value,
-      timestamp: Date.now(),
+    // COALESCE: merge this command into desiredStates[board_id]
+    const existing = this.desiredStates.get(board_id);
+    let payloadObj = existing ? existing.payload : {};
+    // Use cmd as key so multiple changes merge (e.g., DAC1, LED6)
+    payloadObj[cmd] = value;
+
+    this.desiredStates.set(board_id, {
+      payload: payloadObj,
+      owner: userId,
+      ts: Date.now(),
     });
 
-    log.info(`Command queued: ${userId} → ${board_id}: ${cmd}=${value}`);
+    // Mark pending for flush
+    this.pendingBoards.add(board_id);
+
+    // Immediate ack that we accepted the update (not yet sent to board)
+    if (DASHBOARD_ACK_IMMEDIATE) {
+      this.sendNotification(userId, {
+        type: 'accepted',
+        message: 'Command accepted and coalesced',
+        board_id,
+        cmd,
+        value,
+      });
+    }
+
+    log.info(`Command coalesced: ${userId} → ${board_id}: ${cmd}=${value}`);
   }
 
   /**
@@ -349,7 +386,7 @@ class BridgeServer {
    */
   async processCommand(command) {
     const { board_id, user_id, cmd, value } = command;
-    
+
     // Build MQTT message for STM32
     const stm32Command = {
       cmd: cmd,
@@ -359,7 +396,7 @@ class BridgeServer {
     };
 
     const topic = `stm32/${board_id}/commands`;
-    
+
     this.client.publish(topic, JSON.stringify(stm32Command), { qos: 1 }, (err) => {
       if (err) {
         log.error(`Failed to forward command to ${board_id}:`, err);
@@ -372,7 +409,7 @@ class BridgeServer {
       } else {
         log.info(`✓ Command forwarded: ${board_id} ← ${cmd}=${value} (user: ${user_id})`);
         this.statistics.commandsProcessed++;
-        
+
         // Send acknowledgment to user
         this.sendNotification(user_id, {
           type: 'success',
@@ -393,7 +430,7 @@ class BridgeServer {
       ...state,
       last_updated: Date.now(),
     });
-    
+
     log.debug(`State updated: ${boardId} (user: ${state.last_controlled_by || 'system'})`);
   }
 
@@ -403,7 +440,7 @@ class BridgeServer {
   handleBoardStatus(boardId, status) {
     const isOnline = status.online === true;
     log.info(`Board ${boardId}: ${isOnline ? 'ONLINE' : 'OFFLINE'}`);
-    
+
     // If board goes offline, release its lock
     if (!isOnline) {
       this.lockManager.release(boardId);
@@ -411,11 +448,86 @@ class BridgeServer {
   }
 
   /**
-   * Send notification to specific user
+   * Flush coalesced desired states to boards (debounced per-board)
+   * Sends individual commands in firmware-compatible format:
+   * {"cmd":"DAC1","value":123,"user_id":"alice","timestamp":...}
+   */
+  flushDesiredStates() {
+    if (this.pendingBoards.size === 0) return;
+    const now = Date.now();
+
+    // Iterate snapshot to avoid mutation issues
+    const boards = Array.from(this.pendingBoards);
+    for (const boardId of boards) {
+      const ds = this.desiredStates.get(boardId);
+      if (!ds) {
+        this.pendingBoards.delete(boardId);
+        continue;
+      }
+
+      const last = this.lastPublished.get(boardId) || 0;
+      if ((now - last) < DESIRED_STATE_FLUSH_MS) {
+        // Throttle per-board publishes
+        continue;
+      }
+
+      if (!this.client || !this.client.connected) {
+        log.warn(`MQTT not connected; deferring publish for ${boardId}`);
+        continue;
+      }
+
+      const topic = `stm32/${boardId}/commands`;
+      const cmds = Object.entries(ds.payload);
+      let published = 0;
+
+      // Fallback: send individual commands (firmware-compatible format)
+      for (const [cmd, value] of cmds) {
+        const singleCmd = {
+          cmd: cmd,
+          value: value,
+          user_id: ds.owner,
+          timestamp: Date.now(),
+        };
+
+        this.client.publish(topic, JSON.stringify(singleCmd), { qos: 1 }, (err) => {
+          if (err) {
+            log.error(`Failed to publish ${cmd}=${value} to ${boardId}:`, err);
+          } else {
+            log.info(`✓ Coalesced ${cmd}=${value} published to ${boardId} (owner: ${ds.owner})`);
+            this.statistics.commandsProcessed++;
+          }
+        });
+        published++;
+      }
+
+      if (published > 0) {
+        this.lastPublished.set(boardId, Date.now());
+        this.pendingBoards.delete(boardId);
+        this.desiredStates.delete(boardId);
+
+        // Notify the owner that the command was sent
+        this.sendNotification(ds.owner, {
+          type: 'success',
+          message: 'Command sent',
+          board_id: boardId,
+          cmds: ds.payload,
+        });
+      }
+    }
+  }
+
+  /**
+   * Send notification to specific user (connection-guarded)
    */
   sendNotification(userId, notification) {
     const topic = `dashboard/${userId}/notification`;
-    this.client.publish(topic, JSON.stringify(notification), { qos: 1 });
+    if (!this.client || !this.client.connected) {
+      log.warn('MQTT not connected; cannot send notification', notification);
+      return;
+    }
+    this.client.publish(topic, JSON.stringify(notification), { qos: 1 }, (err) => {
+      if (err) log.error('Notification publish failed:', err);
+    });
   }
 
   /**
@@ -460,7 +572,7 @@ function startHttpServer(bridgeServer) {
   app.get('/api/board/:boardId/state', (req, res) => {
     const { boardId } = req.params;
     const state = bridgeServer.boardStates.get(boardId);
-    
+
     if (state) {
       res.json(state);
     } else {
@@ -472,7 +584,7 @@ function startHttpServer(bridgeServer) {
   app.get('/api/board/:boardId/lock', (req, res) => {
     const { boardId } = req.params;
     const owner = bridgeServer.lockManager.getOwner(boardId);
-    
+
     res.json({
       board_id: boardId,
       locked: owner !== null,

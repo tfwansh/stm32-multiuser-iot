@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -8,6 +9,7 @@
   <script src="https://unpkg.com/mqtt@5.3.5/dist/mqtt.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1"></script>
 </head>
+
 <body>
   <div class="container">
     <!-- Header -->
@@ -43,16 +45,17 @@
 
     <!-- Main Dashboard (hidden until connected) -->
     <div id="dashboard-content" class="hidden">
-      
+
       <!-- Actuator Controls -->
       <section class="card">
         <h2>⚡ Actuator Controls</h2>
-        
+
         <div class="control-group">
           <label>DAC1 Output (0-4095 mV)</label>
           <div class="slider-container">
             <input type="range" id="dac1-slider" min="0" max="4095" value="0" step="1">
             <input type="number" id="dac1-value" min="0" max="4095" value="0" class="value-input">
+            <button id="dac1-apply" class="btn btn-apply">Apply</button>
             <span class="unit">mV</span>
           </div>
         </div>
@@ -62,6 +65,7 @@
           <div class="slider-container">
             <input type="range" id="dac2-slider" min="0" max="4095" value="0" step="1">
             <input type="number" id="dac2-value" min="0" max="4095" value="0" class="value-input">
+            <button id="dac2-apply" class="btn btn-apply">Apply</button>
             <span class="unit">mV</span>
           </div>
         </div>
@@ -80,6 +84,7 @@
           <div class="slider-container">
             <input type="range" id="latency-slider" min="10" max="10000" value="100" step="10">
             <input type="number" id="latency-value" min="10" max="10000" value="100" class="value-input">
+            <button id="latency-apply" class="btn btn-apply">Apply</button>
             <span class="unit">ms</span>
           </div>
         </div>
@@ -154,4 +159,5 @@
 
   <script src="dashboard.js"></script>
 </body>
+
 </html>
