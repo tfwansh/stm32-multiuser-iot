@@ -28,7 +28,7 @@ const CONFIG = {
 };
 
 // Lock duration must match server (ms)
-const LOCK_DURATION_MS = 15000;
+const LOCK_DURATION_MS = 3000;
 
 /* ==================== STATE ==================== */
 const STATE = {
@@ -112,11 +112,15 @@ function connectMQTT() {
     const brokerUrl = `${CONFIG.mqtt.protocol}://${CONFIG.mqtt.host}:${CONFIG.mqtt.port}`;
     console.log(`Connecting to ${brokerUrl} as ${userId}...`);
 
-    STATE.client = mqtt.connect(brokerUrl, {
-        clientId: `dashboard-${userId}-${Math.random().toString(16).slice(2, 8)}`,
-        clean: true,
-        reconnectPeriod: 5000,
-    });
+STATE.client = mqtt.connect(brokerUrl, {
+    clientId: `dashboard-${userId}-${Math.random().toString(16).slice(2, 8)}`,
+    clean: true,
+    reconnectPeriod: 5000,
+
+    username: "bridge-server",
+    password: "95390"
+});
+
 
     STATE.client.on('connect', onMQTTConnect);
     STATE.client.on('message', onMQTTMessage);
