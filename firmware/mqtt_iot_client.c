@@ -21,6 +21,7 @@
 #include "custom_adc.h"
 #include "custom_dac.h"
 #include "webserver_sensors.h"
+#include "script_engine.h"
 
 #include "MQTTClient.h"
 #include "net_connect.h"
@@ -49,7 +50,6 @@ static unsigned char readbuf[MQTT_READ_BUFFER_SIZE];
 static int32_t g_sock = -1;
 
 static uint32_t g_publish_interval_ms = DEFAULT_PUBLISH_INTERVAL_MS;
-static char g_last_control_user[32] = "system";
 
 /* Flow Control State */
 static uint32_t g_consecutive_telemetry_failures = 0;
@@ -228,12 +228,10 @@ void publish_state(void) {
            "\"dac\":{\"dac1\":%lu,\"dac2\":%lu},"
            "\"actuators\":{\"led6\":%s},"
            "\"latency_ms\":%lu,"
-           "\"fw\":\"v5.0.0-final\","
-           "\"last_controlled_by\":\"%s\""
+           "\"fw\":\"v5.0.0-final\""
            "}",
            MQTT_CLIENT_ID, now, HAL_GetTick(), dac1, dac2,
-           led6_status ? "true" : "false", g_publish_interval_ms,
-           g_last_control_user);
+           led6_status ? "true" : "false", g_publish_interval_ms);
 
   MQTTMessage message;
   message.payload = json_payload;
@@ -290,7 +288,23 @@ static int publish_telemetry_fast(const char *payload) {
   }
 }
 
-/* ==================== COMMAND HANDLER ==================== */
+/* ==================== COMMAND & SCRIPT HANDLERS ==================== */
+
+void script_arrived_callback(MessageData *md) {
+  MQTTMessage *msg = md->message;
+  char payload[1024];
+
+  int len = (msg->payloadlen < sizeof(payload) - 1) ? msg->payloadlen
+                                                    : sizeof(payload) - 1;
+  memcpy(payload, msg->payload, len);
+  payload[len] = '\0';
+
+  if (script_parse(payload)) {
+      printf("[SCRIPT] Successfully parsed %d bytes.\n", len);
+  } else {
+      printf("[SCRIPT] Failed to parse script.\n");
+  }
+}
 
 void message_arrived_callback(MessageData *md) {
   MQTTMessage *msg = md->message;
@@ -303,14 +317,12 @@ void message_arrived_callback(MessageData *md) {
 
   char cmd_str[16] = {0};
   char val_str[16] = {0};
-  char user_id[32] = {0};
 
   if (!json_get_value(payload, "cmd", cmd_str, sizeof(cmd_str))) {
     return;
   }
 
   json_get_value(payload, "value", val_str, sizeof(val_str));
-  json_get_value(payload, "user_id", user_id, sizeof(user_id));
 
   int value_int = atoi(val_str);
   if (strstr(val_str, "true"))
@@ -323,13 +335,13 @@ void message_arrived_callback(MessageData *md) {
   if (strcmp(cmd_str, "DAC1") == 0) {
     value_int = (value_int < 0) ? 0 : (value_int > 4095) ? 4095 : value_int;
     Custom_DAC_Set_Value(1, (uint32_t)value_int);
-    printf("[CMD] DAC1=%d (%s)\n", value_int, user_id);
+    printf("[CMD] DAC1=%d\n", value_int);
     state_changed = 1;
 
   } else if (strcmp(cmd_str, "DAC2") == 0) {
     value_int = (value_int < 0) ? 0 : (value_int > 4095) ? 4095 : value_int;
     Custom_DAC_Set_Value(2, (uint32_t)value_int);
-    printf("[CMD] DAC2=%d (%s)\n", value_int, user_id);
+    printf("[CMD] DAC2=%d\n", value_int);
     state_changed = 1;
 
   } else if (strcmp(cmd_str, "LED6") == 0) {
@@ -338,7 +350,7 @@ void message_arrived_callback(MessageData *md) {
     } else {
       BSP_LED_Off(LED6);
     }
-    printf("[CMD] LED6=%d (%s)\n", value_int, user_id);
+    printf("[CMD] LED6=%d\n", value_int);
     state_changed = 1;
 
   } else if (strcmp(cmd_str, "LATENCY") == 0) {
@@ -347,13 +359,8 @@ void message_arrived_callback(MessageData *md) {
     if (value_int > MAX_PUBLISH_INTERVAL_MS)
       value_int = MAX_PUBLISH_INTERVAL_MS;
     g_publish_interval_ms = (uint32_t)value_int;
-    printf("[CMD] LATENCY=%lums (%s)\n", g_publish_interval_ms, user_id);
+    printf("[CMD] LATENCY=%lums\n", g_publish_interval_ms);
     state_changed = 1;
-  }
-
-  if (state_changed && strlen(user_id) > 0) {
-    strncpy(g_last_control_user, user_id, sizeof(g_last_control_user) - 1);
-    g_last_control_user[sizeof(g_last_control_user) - 1] = '\0';
   }
 
   if (state_changed) {
@@ -420,6 +427,10 @@ static int mqtt_connect_broker(void) {
 static int mqtt_subscribe_commands(void) {
   int rc = MQTTSubscribe(&mqtt_client, TOPIC_COMMANDS, QOS1,
                          message_arrived_callback);
+  if (rc == 0) {
+      rc = MQTTSubscribe(&mqtt_client, TOPIC_SCRIPT, QOS1,
+                         script_arrived_callback);
+  }
   return (rc == 0) ? 0 : -1;
 }
 
@@ -429,6 +440,7 @@ void mqtt_iot_client_run(void) {
   BSP_LED_Init(LED6);
   Custom_ADC_Init();
   Custom_DAC_Init();
+  script_engine_init();
 
   float temperature, humidity, pressure;
   uint32_t last_telemetry_publish = 0;
@@ -648,6 +660,33 @@ void mqtt_iot_client_run(void) {
 
       uint32_t adc_values[6] = {0};
       Custom_ADC_Read_All(adc_values, 6);
+
+      /* Script Execution */
+      ScriptInputs s_in = {
+          .temp = temperature,
+          .humid = humidity,
+          .press = pressure,
+          .adc = { (float)adc_values[0], (float)adc_values[1], (float)adc_values[2],
+                   (float)adc_values[3], (float)adc_values[4], (float)adc_values[5] }
+      };
+      ScriptOutputs s_out = {
+          .dac1 = Custom_DAC_Get_Value(1),
+          .dac2 = Custom_DAC_Get_Value(2),
+          .led6 = (BSP_LED_GetState(LED6) != 0)
+      };
+      
+      script_execute(&s_in, &s_out);
+      
+      if (s_out.outputs_changed) {
+          Custom_DAC_Set_Value(1, s_out.dac1);
+          Custom_DAC_Set_Value(2, s_out.dac2);
+          if (s_out.led6) {
+              BSP_LED_On(LED6);
+          } else {
+              BSP_LED_Off(LED6);
+          }
+          g_state_update_pending = true;
+      }
 
       /* Fill the coalescing buffer; we'll attempt to flush it later */
       snprintf(g_latest_telemetry, sizeof(g_latest_telemetry),

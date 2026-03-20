@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>STM32 Local Control App</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="https://unpkg.com/mqtt@5.3.5/dist/mqtt.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/acorn/8.11.3/acorn.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns"></script>
+  <script src="compiler.js"></script>
+</head>
+
+<body>
+  <div class="container">
+    <!-- Header -->
+    <header style="display: flex; justify-content: space-between; align-items: center; background: var(--card-bg); padding: 1.5rem; border-radius: 12px; margin-bottom: 2rem;">
+      <div style="display: flex; align-items: center; gap: 15px;">
+        <h1 style="margin: 0;">🔧 STM32 Control Hub</h1>
+        <span id="connection-status" class="status offline" style="font-size: 0.8em; padding: 4px 10px; border-radius: 12px;">Disconnected</span>
+      </div>
+      <div class="header-info" style="gap: 10px;">
+        <button id="disconnect-btn" class="btn btn-warning" style="display: none; background: #f59e0b; color: white;">Disconnect Board</button>
+        <button id="stop-server-btn" class="btn btn-danger" style="background: #ef4444; color: white;">Stop Server</button>
+      </div>
+    </header>
+
+    <!-- Board Discovery & Connection -->
+    <section id="connection-panel" class="card">
+      <h2 style="display: inline-block; margin-right: 15px;">📡 Device Connection</h2>
+      <button id="scan-boards-btn" class="btn btn-apply" style="margin-bottom: 1.5rem;">↺ Scan for Active Boards</button>
+      
+      <div class="form-group">
+        <label for="board-select">Select Available Board:</label>
+        <select id="board-select">
+          <option value="">-- No boards found, connect board to WiFi --</option>
+        </select>
+        <label for="user-input" style="display:none;">Username:</label>
+        <input type="text" id="user-input" value="Admin" style="display:none;" />
+        <button id="connect-btn" class="btn btn-primary" disabled>Connect to Board</button>
+      </div>
+    </section>
+
+    <!-- Main Dashboard (hidden until connected) -->
+    <div id="dashboard-content" class="hidden">
+
+      <!-- Script Editor -->
+      <section class="card" style="border-left: 4px solid var(--primary-color);">
+        <h2 style="color: var(--primary-color);">📜 Control Script / PID Editor</h2>
+        <p style="color: var(--text-muted); margin-bottom: 15px;">
+          Write custom logic here. This runs <b>locally on the board</b> at high speed. 
+          Use variables <code>temp, humid, press, adc0..5</code> and control <code>dac1, dac2, led6</code>. <br>
+          <i>Example:</i> <code>IF temp > 25.0 THEN led6 = 1 ELSE led6 = 0 ENDIF</code> or <code>dac1 = adc0 * 2.5</code>
+        </p>
+        <div class="form-group" style="display: block;">
+<!-- Provide a nice placeholder showing real aliasing logic -->
+<textarea id="script-editor" rows="11" style="width: 100%; font-family: monospace; font-size: 14px; padding: 15px; border-radius: 8px; border: 2px solid var(--border-color); background: #0f172a; color: #a5b4fc;" spellcheck="false" placeholder="let pv1 = adc0;
+let sp1 = adc1;
+let hys = adc2;
+let out2 = dac2;
+
+if (pv1 >= sp1 + (hys * 0.5)) {
+    out2 = 100;
+} else if (pv1 <= sp1 - (hys * 0.5)) {
+    out2 = 0;
+}"></textarea>
+          <div style="display: flex; gap: 10px; margin-top: 15px;">
+            <button id="flash-script-btn" class="btn btn-primary" style="background: linear-gradient(135deg, #10b981, #059669);">Flash Script to Board</button>
+            <button id="clear-script-btn" class="btn" style="background: var(--card-bg); color: var(--text-color); border: 2px solid var(--border-color);">Clear Loop</button>
+          </div>
+        </div>
+        <div id="compiler-output" style="margin-top: 15px; font-size: 0.9em; padding: 10px; border-radius: 6px; background: rgba(0,0,0,0.2); display: none;"></div>
+      </section>
+
+      <!-- Actuator Controls -->
+      <section class="card">
+        <h2>⚡ Manual Override Controls</h2>
+        <p style="color: var(--warning-color); font-size: 0.9em; margin-bottom: 15px;">Manually setting these will be overridden if heavily driven by the Script.</p>
+
+        <div class="control-group">
+          <label>DAC1 Setpoint (0-4095)</label>
+          <div class="slider-container">
+            <input type="range" id="dac1-slider" min="0" max="4095" value="0" step="1">
+            <input type="number" id="dac1-value" min="0" max="4095" value="0" class="value-input">
+            <button id="dac1-apply" class="btn btn-apply">Apply</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label>DAC2 Setpoint (0-4095)</label>
+          <div class="slider-container">
+            <input type="range" id="dac2-slider" min="0" max="4095" value="0" step="1">
+            <input type="number" id="dac2-value" min="0" max="4095" value="0" class="value-input">
+            <button id="dac2-apply" class="btn btn-apply">Apply</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label>LED6 (Red LED)</label>
+          <div class="toggle-container">
+            <button id="led6-toggle" class="btn btn-toggle off" data-state="false">
+              <span class="toggle-label">OFF</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label>Telemetry Rate</label>
+          <div class="slider-container">
+            <input type="range" id="latency-slider" min="10" max="10000" value="100" step="10">
+            <input type="number" id="latency-value" min="10" max="10000" value="100" class="value-input">
+            <button id="latency-apply" class="btn btn-apply">Apply</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Sensor Telemetry -->
+      <section class="card">
+        <h2>📊 Sensor Telemetry</h2>
+        <div class="telemetry-grid">
+          <div class="telemetry-item">
+            <span class="telemetry-label">Temperature</span>
+            <span class="telemetry-value" id="temp-value">--</span>
+            <span class="telemetry-unit">°C</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="telemetry-label">Humidity</span>
+            <span class="telemetry-value" id="humid-value">--</span>
+            <span class="telemetry-unit">%</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="telemetry-label">Pressure</span>
+            <span class="telemetry-value" id="press-value">--</span>
+            <span class="telemetry-unit">hPa</span>
+          </div>
+        </div>
+
+        <h3>ADC Channels</h3>
+        <div class="adc-grid">
+          <div class="adc-channel">
+            <label>ADC0</label>
+            <span id="adc0-value">0</span>
+          </div>
+          <div class="adc-channel">
+            <label>ADC1</label>
+            <span id="adc1-value">0</span>
+          </div>
+          <div class="adc-channel">
+            <label>ADC2</label>
+            <span id="adc2-value">0</span>
+          </div>
+          <div class="adc-channel">
+            <label>ADC3</label>
+            <span id="adc3-value">0</span>
+          </div>
+          <div class="adc-channel">
+            <label>ADC4</label>
+            <span id="adc4-value">0</span>
+          </div>
+          <div class="adc-channel">
+            <label>ADC5</label>
+            <span id="adc5-value">0</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Telemetry Chart -->
+      <section class="card">
+        <h2>📈 Temperature Trend</h2>
+        <canvas id="temp-chart"></canvas>
+      </section>
+
+    </div>
+
+    <!-- Toast Notifications -->
+    <div id="toast-container"></div>
+
+  </div>
+
+  <script src="dashboard.js"></script>
+</body>
+
+</html>

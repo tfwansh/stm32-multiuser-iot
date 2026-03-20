@@ -18,13 +18,14 @@ extern "C" {
 #include <stdint.h>
 
 /* ==================== CONFIG ==================== */
-#define MQTT_BROKER_HOST "57.159.29.89"
+#define MQTT_BROKER_HOST "172.20.10.14"
 #define MQTT_BROKER_PORT 1883
 #define MQTT_CLIENT_ID "stm32-01" // Must match dashboard selection
 
 /* Topic Templates (board_id injected at runtime) */
 #define TOPIC_TELEMETRY "stm32/" MQTT_CLIENT_ID "/telemetry"
 #define TOPIC_COMMANDS "stm32/" MQTT_CLIENT_ID "/commands"
+#define TOPIC_SCRIPT "stm32/" MQTT_CLIENT_ID "/script"
 #define TOPIC_STATE "stm32/" MQTT_CLIENT_ID "/state"
 #define TOPIC_STATUS "stm32/" MQTT_CLIENT_ID "/status"
 

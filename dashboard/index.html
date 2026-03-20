@@ -7,8 +7,10 @@
   <title>STM32 Multi-User Dashboard</title>
   <link rel="stylesheet" href="styles.css">
   <script src="https://unpkg.com/mqtt@5.3.5/dist/mqtt.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/acorn/8.11.3/acorn.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns"></script>
+  <script src="compiler.js"></script>
 </head>
 
 <body>
@@ -22,15 +24,9 @@
       </div>
     </header>
 
-    <!-- Lock Warning Banner (hidden by default) -->
-    <div id="lock-banner" class="lock-banner hidden">
-      ⚠️ <strong id="lock-owner">UserX</strong> is currently controlling this board
-      <span id="lock-countdown"></span>
-    </div>
-
     <!-- Board Selection -->
     <section class="card">
-      <h2>Board Selection</h2>
+      <h2>Board Connection (Azure)</h2>
       <div class="form-group">
         <label for="board-select">Select Board:</label>
         <select id="board-select">
@@ -39,35 +35,62 @@
           <option value="stm32-03">STM32-03 (Production)</option>
         </select>
         <label for="user-input">Your Username:</label>
-        <input type="text" id="user-input" placeholder="Enter your name (e.g., Alice)" />
-        <button id="connect-btn" class="btn btn-primary">Connect</button>
+        <input type="text" id="user-input" placeholder="Enter your name" />
+        <button id="connect-btn" class="btn btn-primary">Connect Cloud Broker</button>
       </div>
     </section>
 
     <!-- Main Dashboard (hidden until connected) -->
     <div id="dashboard-content" class="hidden">
 
+      <!-- Script Editor -->
+      <section class="card" style="border-left: 4px solid var(--primary-color);">
+        <h2 style="color: var(--primary-color);">📜 Control Script / PID Editor</h2>
+        <p style="color: var(--text-muted); margin-bottom: 15px;">
+          Write custom logic here. This runs <b>locally on the board</b> at high speed. 
+          Use variables <code>temp, humid, press, adc0..5</code> and control <code>dac1, dac2, led6</code>. <br>
+          <i>Example:</i> <code>IF temp > 25.0 THEN led6 = 1 ELSE led6 = 0 ENDIF</code> or <code>dac1 = adc0 * 2.5</code>
+        </p>
+        <div class="form-group" style="display: block;">
+<!-- Provide a nice placeholder showing real aliasing logic -->
+<textarea id="script-editor" rows="11" style="width: 100%; font-family: monospace; font-size: 14px; padding: 15px; border-radius: 8px; border: 2px solid var(--border-color); background: #0f172a; color: #a5b4fc;" spellcheck="false" placeholder="let pv1 = adc0;
+let sp1 = adc1;
+let hys = adc2;
+let out2 = dac2;
+
+if (pv1 >= sp1 + (hys * 0.5)) {
+    out2 = 100;
+} else if (pv1 <= sp1 - (hys * 0.5)) {
+    out2 = 0;
+}"></textarea>
+          <div style="display: flex; gap: 10px; margin-top: 15px;">
+            <button id="flash-script-btn" class="btn btn-primary" style="background: linear-gradient(135deg, #10b981, #059669);">Flash Script to Board</button>
+            <button id="clear-script-btn" class="btn" style="background: var(--card-bg); color: var(--text-color); border: 2px solid var(--border-color);">Clear Loop</button>
+          </div>
+        </div>
+        <div id="compiler-output" style="margin-top: 15px; font-size: 0.9em; padding: 10px; border-radius: 6px; background: rgba(0,0,0,0.2); display: none;"></div>
+      </section>
+
       <!-- Actuator Controls -->
       <section class="card">
-        <h2>⚡ Actuator Controls</h2>
+        <h2>⚡ Manual Override Controls</h2>
+        <p style="color: var(--warning-color); font-size: 0.9em; margin-bottom: 15px;">Manually setting these will be overridden if heavily driven by the Script.</p>
 
         <div class="control-group">
-          <label>DAC1 Output (0-4095 mV)</label>
+          <label>DAC1 Setpoint (0-4095)</label>
           <div class="slider-container">
             <input type="range" id="dac1-slider" min="0" max="4095" value="0" step="1">
             <input type="number" id="dac1-value" min="0" max="4095" value="0" class="value-input">
             <button id="dac1-apply" class="btn btn-apply">Apply</button>
-            <span class="unit">mV</span>
           </div>
         </div>
 
         <div class="control-group">
-          <label>DAC2 Output (0-4095 mV)</label>
+          <label>DAC2 Setpoint (0-4095)</label>
           <div class="slider-container">
             <input type="range" id="dac2-slider" min="0" max="4095" value="0" step="1">
             <input type="number" id="dac2-value" min="0" max="4095" value="0" class="value-input">
             <button id="dac2-apply" class="btn btn-apply">Apply</button>
-            <span class="unit">mV</span>
           </div>
         </div>
 
@@ -81,17 +104,12 @@
         </div>
 
         <div class="control-group">
-          <label>Telemetry Rate (10ms - 10s)</label>
+          <label>Telemetry Rate</label>
           <div class="slider-container">
             <input type="range" id="latency-slider" min="10" max="10000" value="100" step="10">
             <input type="number" id="latency-value" min="10" max="10000" value="100" class="value-input">
             <button id="latency-apply" class="btn btn-apply">Apply</button>
-            <span class="unit">ms</span>
           </div>
-        </div>
-
-        <div class="metadata">
-          <small>Last controlled by: <strong id="last-user">system</strong></small>
         </div>
       </section>
 
